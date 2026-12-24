@@ -701,6 +701,20 @@ impl USBDevice {
         }
     }
 
+    /// Check whether a failure to set the configuration can be treated as success
+    ///
+    /// Linux refuses USBDEVFS_SETCONFIGURATION with EBUSY if *any* interface is bound to a driver,
+    /// *even if* the requested configuration is already active. This is the normal state of
+    /// a composite device (e.g. one which also has a serial port or mass storage interface).
+    ///
+    /// If *we* have claimed interfaces, this must remain an error. The extension assumes that
+    /// success releases every interface, and we don't know which page has claimed them.
+    fn is_redundant_set_config(&self, value: u8, err: &io::Error) -> bool {
+        err.raw_os_error() == Some(libc::EBUSY)
+            && value == self.current_configuration_id
+            && !self.current_if_state.values().any(|x| x.claimed)
+    }
+
     fn set_configuration(
         &mut self,
         sid: u64,
@@ -726,11 +740,21 @@ impl USBDevice {
             )
         };
         if ret != 0 {
+            let err = io::Error::last_os_error();
+            if self.is_redundant_set_config(value, &err) {
+                log::debug!(
+                    "config 0x{:02x} is already active and in use by other drivers, sid = {}, txn = {}",
+                    value,
+                    sid,
+                    txn_id
+                );
+                return Ok(DeviceOpResult::SendCompletionNow);
+            }
             log::warn!(
                 "SET_CONFIGURATION failed, sid = {}, txn = {}, err = {} ",
                 sid,
                 txn_id,
-                io::Error::last_os_error(),
+                err,
             );
             Err(protocol::Errors::TransferError)
         } else {
@@ -4028,4 +4052,72 @@ fn main() {
     while state.run_loop() {}
 
     log::info!("awawausb stub exiting!");
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    /// A device with a claimable interface 0 and 4, and with configuration 1 active
+    fn test_device() -> USBDevice {
+        let desc = [
+            18, 1, 0, 2, 0xef, 2, 1, 64, 0x34, 0x12, 0x78, 0x56, 0, 1, 0, 0, 0, 2,
+        ];
+        let (device_descriptor, _) =
+            usb_ch9::ch9_core::DeviceDescriptor::from_bytes(&desc).unwrap();
+        let iface = USBInterfaceState {
+            alt_setting: 0,
+            claimed: false,
+        };
+        USBDevice {
+            device_descriptor: *device_descriptor,
+            config_descriptors: Vec::new(),
+            vendor_name: None,
+            product_name: None,
+            serial_number: None,
+            reformatted_config_descriptors: Vec::new(),
+            ep_to_idx: HashMap::new(),
+            iad_map: HashMap::new(),
+            opened: true,
+            current_configuration_id: 1,
+            current_if_state: HashMap::from([(0, iface.clone()), (4, iface)]),
+            _linux_handles: LinuxHandles::new(),
+            _linux_epoll_fd: -1,
+            _linux_timeout_urb: None,
+        }
+    }
+
+    fn err(errno: i32) -> io::Error {
+        io::Error::from_raw_os_error(errno)
+    }
+
+    #[test]
+    fn set_active_config_tolerates_other_drivers() {
+        assert!(test_device().is_redundant_set_config(1, &err(libc::EBUSY)));
+    }
+
+    #[test]
+    fn set_different_config_reports_busy() {
+        assert!(!test_device().is_redundant_set_config(2, &err(libc::EBUSY)));
+    }
+
+    #[test]
+    fn set_active_config_with_claimed_interface_reports_busy() {
+        let mut dev = test_device();
+        dev.current_if_state.get_mut(&4).unwrap().claimed = true;
+        assert!(!dev.is_redundant_set_config(1, &err(libc::EBUSY)));
+    }
+
+    #[test]
+    fn set_active_config_reports_genuine_failures() {
+        for errno in [
+            libc::EPIPE,
+            libc::ETIMEDOUT,
+            libc::EPROTO,
+            libc::ENODEV,
+            libc::EHOSTUNREACH,
+        ] {
+            assert!(!test_device().is_redundant_set_config(1, &err(errno)));
+        }
+    }
 }
