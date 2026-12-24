@@ -328,11 +328,17 @@
             try {
                 configurationValue = configurationValue & 0xff;
 
-                await __awawausb_send_request({
+                let res = await __awawausb_send_request({
                     type: "set_config",
                     dev_handle: this.#device_handle,
                     configurationValue,
                 });
+
+                // Nothing happened, so claimed interfaces and alt settings are still valid.
+                // (If another page changed the configuration, our own state can be outdated.
+                // In that case, we do still need to update it.)
+                if (res.already_active && this.#active_config?.configurationValue === configurationValue)
+                    return;
 
                 this[BACKDOOR_IS_CLAIMED] = new Array();
                 let found_conf = null;

@@ -283,6 +283,7 @@ class PerPageUSBDevice {
             opened: _2,
             page_devices: _3,
             interfaces_claimed: _4,
+            unconfirmed_config_txn: _5,
             ...ret
         } = this.global_usb_dev;
         return ret;
@@ -803,13 +804,31 @@ browser.runtime.onConnect.addListener((p) => {
                 return;
             }
 
+            // If this configuration is already active, do nothing at all
+            // (i.e. keep claimed interfaces, alt settings, and transfers).
+            // The spec says to issue SET_CONFIGURATION regardless, but Chrome doesn't,
+            // and operating systems can refuse to do so. For example, Linux returns EBUSY
+            // if *any* interface has a driver, which is normal for composite devices.
+            let global_usb_dev = page_usb_dev.global_usb_dev;
+            if (global_usb_dev.current_config === conf && global_usb_dev.unconfirmed_config_txn === null) {
+                p.postMessage({
+                    txn_id: m.txn_id,
+                    success: true,
+                    already_active: true,
+                });
+                return;
+            }
+
             page_usb_dev.abort_transactions(-1);
 
             let global_txn_id = `${this_page_id}-${m.txn_id}`;
+            global_usb_dev.unconfirmed_config_txn = global_txn_id;
             page_usb_dev.queue_transaction(global_txn_id, m.txn_id, -1, (res) => {
                 if (!map_native_error(m.txn_id, res)) {
                     console.log("Device configuration changed", page_usb_dev.sid, conf);
-                    page_usb_dev.global_usb_dev.current_config = conf;
+                    global_usb_dev.current_config = conf;
+                    if (global_usb_dev.unconfirmed_config_txn === global_txn_id)
+                        global_usb_dev.unconfirmed_config_txn = null;
 
                     let ifaces_claimed = new Array();
                     for (let iface of found_conf.interfaces) {
@@ -1595,6 +1614,11 @@ nativeport.onMessage.addListener(async (m) => {
             opened: 0,
             interfaces_claimed: iface_claimed,
             page_devices: new Set(),
+            // The latest configuration change, unless it is known to have succeeded.
+            // If this isn't null, `current_config` cannot be trusted.
+            // (The change can be in progress, aborted, or failed. A failure
+            // can leave the device without any active configuration.)
+            unconfirmed_config_txn: null,
         };
         usb_devices.set(sid, global_usb_dev);
 
